@@ -15,7 +15,7 @@ READY = {"bot": ("🤖 নতুন বট", "Build a new Telegram bot. Details:
          "web": ("🌐 ওয়েবসাইট", "Build a website in src/. Details:"),
          "err": ("🐞 এরর ঠিক করো", "Find and fix this error. Details:")}
 HELP = """
-/team <goal>  force the full team
+/team <goal>  multi-agent mode (uses many tokens)
 /remember <text>, /memory, /forget
 /undo  revert the last file change
 /zip [folder]  get the project as ZIP
@@ -57,7 +57,7 @@ class Features:
 
     def extra_command(self, chat, cmd, arg):
         if cmd == "/team" and arg:
-            self.start_task(chat, arg, "team", "job", force=True)
+            self.start_task(chat, arg, "team", "job")
         elif cmd == "/remember" and arg:
             self.memory.set("notes", (self.memory.get("notes", "") + f"\n- {arg}")[-1500:])
             self.send(chat, "মনে রাখলাম।")

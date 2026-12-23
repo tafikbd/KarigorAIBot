@@ -535,3 +535,7 @@ def main():
     finally:
         stop_event.set()
         bot.executor.kill()
+
+
+if __name__ == "__main__":
+    main()

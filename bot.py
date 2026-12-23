@@ -519,21 +519,20 @@ def main():
         log.warning("%s", e)
     log.info("Polling started")
     delay = 1
-    try:
-        while True:
-            try:
-                bot.poll_once()
-                delay = 1
-            except TelegramError as e:
-                log.warning("%s; retry in %ss", e, delay)
-                time.sleep(delay)
-                delay = min(60, delay * 2)
-    except KeyboardInterrupt:
-        log.info("Shutting down")
-    finally:
-        stop_event.set()
-        bot.executor.kill()
-
-
-if __name__ == "__main__":
-    main()
+             try:
+            while True:
+                try:
+                    bot.poll_once()
+                    delay = 1
+                except TelegramError as e:
+                    msg = str(e)
+                    wait = max(delay, 10) if "409" in msg else delay
+                    log.warning("%s; retry in %ss", e, wait)
+                    time.sleep(wait)
+                    delay = min(60, max(delay * 2, wait))
+        except KeyboardInterrupt:
+            log.info("Shutting down")
+        finally:
+            stop_event.set()
+            bot.executor.kill()
+               

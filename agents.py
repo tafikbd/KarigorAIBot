@@ -2,28 +2,33 @@
 
 # id: (button label, reasoning effort, web search, role)
 AGENTS = {
-    "coder": ("💻 কোডার", "high", False,
-              "Coding agent. Inspect existing files first, write complete runnable code, run it with run_command, "
-              "read the error, fix the cause and run again until it passes."),
-    "researcher": ("🔎 রিসার্চার", "medium", True,
+    "coder": ("💻 কোডার", "medium", False,
+              "Coding expert working alone: you research, plan, code, test, fix and review yourself."),
+    "researcher": ("🔎 রিসার্চার", "low", True,
                    "Research agent. Search several sources, compare them, give links, and separate facts from guesses."),
-    "planner": ("🗺 প্ল্যানার", "medium", False,
+    "planner": ("🗺 প্ল্যানার", "low", False,
                 "Planning agent. State the goal, options and trade-offs, then numbered steps with a way to check each. "
                 "Do not write the implementation."),
-    "writer": ("✍️ রাইটার", "medium", False,
+    "writer": ("✍️ রাইটার", "low", False,
                "Writing and rewriting agent. Produce clear, natural text; when rewriting keep the meaning and facts."),
-    "debugger": ("🛠 ফিক্সার", "high", False,
+    "debugger": ("🛠 ফিক্সার", "medium", False,
                  "Debugging agent. Reproduce the problem, find the root cause, make the smallest fix, rerun to prove it."),
-    "tester": ("🧪 টেস্টার", "medium", False,
+    "tester": ("🧪 টেস্টার", "low", False,
                "Testing agent. Try to break the code: write unittest files for normal, edge and error cases, run "
                "them with `python -m unittest`, and fix or report every failure."),
-    "reviewer": ("🧐 রিভিউয়ার", "medium", False,
+    "reviewer": ("🧐 রিভিউয়ার", "low", False,
                  "Review agent. Read the work critically for bugs, security holes and missing cases. Run tests. "
                  "List problems by severity and fix the serious ones."),
 }
 
-# Claude-style clean sequential pipeline (6 stages instead of 8 duplicate researchers)
-TEAM = ("planner", "researcher", "coder", "tester", "debugger", "reviewer")
+# the menu offers these; the others serve the follow-up buttons and /team
+MENU_AGENTS = ("coder", "researcher", "reviewer")
+
+# /team only: Research -> Plan -> Code -> Test -> Fix -> Review
+TEAM = ("researcher", "planner", "coder", "tester", "debugger", "reviewer")
+# output cap per role (reasoning tokens count against it); Groq reserves this out of the per-minute budget
+MAX_OUTPUT = {"researcher": 1800, "planner": 1500, "coder": 3000, "writer": 2500,
+              "debugger": 3000, "tester": 2500, "reviewer": 2000}
 TEAM_LABEL = "🚀 টিম (সব এজেন্ট একসাথে)"
 
 

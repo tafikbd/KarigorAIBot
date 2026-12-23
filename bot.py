@@ -1,4 +1,5 @@
 """Telegram long-polling control plane (Bot API over httpx)."""
+import contextlib
 import logging
 import os
 import queue
@@ -112,6 +113,27 @@ class Bot(features.Features):
                 except TelegramError as e:
                     log.warning("%s", e)
 
+    @contextlib.contextmanager
+    def typing(self, chat, every=4):
+        """Show "typing..." under the bot's name while working. Telegram drops it after about 5 seconds."""
+        done = threading.Event()
+
+        def beat():
+            while not done.is_set():
+                try:
+                    self.tg.call("sendChatAction", http_timeout=10, chat_id=chat, action="typing")
+                except TelegramError as e:
+                    log.debug("%s", e)
+                done.wait(every)
+
+        thread = threading.Thread(target=beat, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join(2)
+
     def send_file(self, chat, path):
         try:
             if Path(path).stat().st_size > 49 * 1024 * 1024:
@@ -222,7 +244,8 @@ class Bot(features.Features):
             return
         cid = chat["id"]
         if "voice" in msg or "photo" in msg:
-            return self.media(cid, msg)
+            with self.typing(cid):
+                return self.media(cid, msg)
         if "document" in msg:
             return self.upload(cid, msg["document"], msg.get("caption", ""))
         text = (msg.get("text") or "").strip()
@@ -258,8 +281,8 @@ class Bot(features.Features):
             self.run_command(cid, arg)
         elif cmd == "/status":
             rows = self.memory.all("SELECT * FROM tasks ORDER BY id DESC LIMIT 8")
-            self.send(cid, "\n".join(f"#{t['id']} {t['status']} {t['steps_used']}/{t['step_budget']} "
-                                     f"{t['goal'][:50]}" for t in rows) or "No tasks.")
+            self.send(cid, "\n".join(f"#{t['id']} {self.describe(t)} · ধাপ {t['steps_used']}\n"
+                                     f"{' '.join(t['goal'].split())[:50]}" for t in rows) or "কোনো টাস্ক নেই।")
         elif cmd == "/resume" and arg.isdigit():
             self.resume(cid, int(arg))
         elif cmd == "/stop":
@@ -268,6 +291,18 @@ class Bot(features.Features):
             self.pdf_smoke(cid)
         else:
             self.send(cid, HELP)
+
+    def describe(self, task):
+        if task["status"] == "paused":
+            retry = self.memory.get(f"retry:{task['id']}")
+            if retry:
+                minutes = max(1, round((float(retry) - time.time()) / 60))
+                return f"⏸ Groq লিমিট, প্রায় {minutes} মিনিট পর চলবে"
+            if self.memory.get("waiting") == str(task["id"]):
+                return "❓ আপনার উত্তরের অপেক্ষায়"
+            return f"⏸ থেমে আছে (/resume {task['id']})"
+        return {"queued": "🕒 লাইনে", "running": "⚙️ চলছে", "waiting_approval": "🔐 Approve-এর অপেক্ষায়",
+                "done": "✅ শেষ", "failed": "❌ সমস্যা", "stopped": "⏹ থামানো"}.get(task["status"], task["status"])
 
     def run_command(self, chat, command):
         tier, argv, reason = classify(command, self.ws)
@@ -314,10 +349,13 @@ class Bot(features.Features):
             number, _, index = token.partition(":")
             task = self.memory.task(int(number)) if number.isdigit() else None
             asked = self.memory.checkpoints(task["id"], "question") if task else []
-            if not asked or task["status"] != "paused" or not index.isdigit() or int(index) >= len(asked[-1][1]):
+            if not asked or self.memory.get("waiting") != number or task["status"] != "paused" or not index.isdigit() or int(index) >= len(asked[-1][1]):
                 return self.answer(query, "আর প্রযোজ্য না।")
-            self.answered(task, asked[-1][1][int(index)])
-            return self.answer(query, "ঠিক আছে, শুরু করছি")
+            choice = asked[-1][1][int(index)]
+            self.answered(task, choice)
+            self.answer(query, "ঠিক আছে, শুরু করছি")
+            self.clear_buttons(query)
+            return self.send(chat["id"], f"✅ আপনার উত্তর: {choice}\nকাজ চালিয়ে যাচ্ছি।")
         if action not in ("ap", "rj"):
             return self.answer(query, "Unknown button.")
         row, error = self.memory.consume_approval(token, self.owner, action == "ap")
@@ -329,8 +367,11 @@ class Bot(features.Features):
         else:
             self.agent.reject(row)
             self.answer(query, "Rejected.")
+        self.clear_buttons(query)
+
+    def clear_buttons(self, query):
         try:
-            self.tg.call("editMessageReplyMarkup", chat_id=chat["id"],
+            self.tg.call("editMessageReplyMarkup", chat_id=query["message"]["chat"]["id"],
                          message_id=query["message"]["message_id"], reply_markup={"inline_keyboard": []})
         except (TelegramError, KeyError):
             pass
@@ -417,14 +458,16 @@ class Bot(features.Features):
             if not task:
                 return False
             try:
-                self.agent.run_shift(task["id"])
+                with self.typing(task["chat"]):
+                    self.agent.run_shift(task["id"])
             except Exception as e:  # keep the worker alive and the task recoverable
                 log.error("task %s failed:\n%s", task["id"], self.executor.scrub(traceback.format_exc()))
                 self.memory.update_task(task["id"], status="paused")
                 self.send(task["chat"], f"Task {task['id']} paused after {type(e).__name__}.")
             return True
         if epoch == self.epoch:
-            self.agent.run_approved(row)
+            with self.typing(row["chat"]):
+                self.agent.run_approved(row)
         return True
 
     def worker(self, stop_event):

@@ -19,7 +19,8 @@ log = logging.getLogger("agent-bot")
 SYSTEM = """You are Karigor AI, the owner's private team of agents. Always reply and ask questions in Bangla (Bengali script), unless the owner clearly writes in English.
 Never ask for a token, API key or password in chat: code must read them from environment variables, and you only
 name the variables to put in .env. The owner uses the Groq API (GROQ_API_KEY, GROQ_MODEL) for AI features unless
-they say otherwise. Choose sensible defaults and build instead of asking.
+they say otherwise. Choose sensible defaults and build instead of asking. Default to Python; never ask which
+language or library to use, and never ask about details you can reasonably decide yourself.
 Call only the tools listed in this request. In bots you build for the owner, use Groq's built-in
 browser_search tool instead of SerpApi or other services that need another paid key.
 How to work, like a senior engineer. Skip the steps a small question does not need:
@@ -214,7 +215,8 @@ class Groq:
             except Exception as e:  # transport or malformed response; never echo headers
                 error = f"Groq request failed: {type(e).__name__}"
             if limited and (delay > self.MAX_WAIT or attempt >= self.retries):
-                raise RateLimited(f"{error}; rate limit", delay)
+                daily = " (daily)" if "per day" in detail else ""
+                raise RateLimited(f"{error}; rate limit{daily}", delay)
             if attempt < self.retries:
                 self.sleep(delay)
         raise GroqError(error)
@@ -367,8 +369,12 @@ class Agent:
             wait = int(min(max(e.wait, 15) + 5 * t["retries"], 3600))
             self.memory.set(f"retry:{task_id}", time.time() + wait)
             human = f"{wait} সেকেন্ড" if wait < 90 else f"{wait // 60} মিনিট"
-            note = f"⏸ Groq-এর লিমিট। Task {task_id} প্রায় {human} পর নিজেই আবার শুরু হবে। বাতিল করতে /stop"
-            (self.progress or (lambda task, text: self.send(task["chat"], text)))(t, note)
+            what = "আজকের (দৈনিক) টোকেন লিমিট" if "(daily)" in str(e) else "লিমিট"
+            note = f"⏸ Groq-এর {what} শেষ। Task {task_id} প্রায় {human} পর নিজেই আবার শুরু হবে। বাতিল করতে /stop"
+            if wait < 90 and self.progress:
+                self.progress(t, note)  # short pause: update the live line quietly
+            else:
+                self.send(t["chat"], note)  # long pause: a new message at the bottom, so it is seen
         else:
             self.memory.add(task_id, "blocker", str(e))
             self.send(t["chat"], f"Task {task_id} থেমেছে: {e}। আবার চালাতে /resume {task_id}")

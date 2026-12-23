@@ -4,6 +4,7 @@ import os
 import queue
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from agent import Agent, Groq
@@ -295,6 +296,28 @@ class Bot:
                 log.error("update failed: %s", type(e).__name__)
 
 
+class Health(BaseHTTPRequestHandler):
+    """Answers "ok" so hosts that require an open port (Render Web Service) stay happy."""
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        if self.command == "GET":
+            self.wfile.write(b"ok")
+
+    do_HEAD = do_GET
+
+    def log_message(self, *args):
+        pass
+
+
+def start_health_server(port):
+    server = ThreadingHTTPServer(("0.0.0.0", port), Health)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
 def load_env(path):
     if not path.is_file():
         return
@@ -331,6 +354,8 @@ def main():
               token_budget=int(os.environ.get("TOKEN_BUDGET", 400000)),
               context_chars=int(os.environ.get("CONTEXT_CHARS", 8000)),
               cmd_timeout=int(os.environ.get("CMD_TIMEOUT", 120)))
+    if os.environ.get("PORT"):
+        start_health_server(int(os.environ["PORT"]))
     stop_event = threading.Event()
     thread = threading.Thread(target=bot.worker, args=(stop_event,), daemon=True)
     thread.start()

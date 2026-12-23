@@ -20,7 +20,7 @@ MAX_FILE = 20 * 1024 * 1024
 GREETINGS = {"hi", "hello", "hey", "salam", "thanks", "ok", "হাই", "হ্যালো", "সালাম", "আসসালামু আলাইকুম", "ধন্যবাদ"}
 AGENTS_BUTTON, WORK_BUTTON = "🤖 এজেন্ট বাছুন", "📂 কাজ ও ফাইল"
 MENU = {"📊 স্ট্যাটাস": "/status", "📁 ফাইল": "/files", "⏹ থামাও": "/stop", "🆕 নতুন চ্যাট": "/reset"}
-COMMANDS = (("menu", "বাটন মেনু"), ("status", "কাজের অবস্থা"), ("files", "ফাইল তালিকা"),
+COMMANDS = (("menu", "বাটন মেনু"), ("auto", "অটো মোড (৩০ মিনিট)"), ("status", "কাজের অবস্থা"), ("files", "ফাইল তালিকা"),
             ("stop", "সব থামাও"), ("reset", "নতুন চ্যাট"), ("help", "সাহায্য"))
 FOLLOW_UPS = {"fix": ("debugger", "Find and fix problems in this work"),
               "review": ("reviewer", "Review this work"),
@@ -158,6 +158,21 @@ class Bot(features.Features):
         rows.append([{"text": "↩️ Undo", "callback_data": "m:undo"}, {"text": "🗜 ZIP নাও", "callback_data": "m:zip"}])
         self.send(chat, "কী দেখতে চান?", {"inline_keyboard": rows})
 
+    def answered(self, task, answer):
+        self.memory.set("waiting", "")
+        self.memory.add(task["id"], "decision", f"Owner answered: {answer[:500]}. Do not ask again.")
+        self.memory.update_task(task["id"], status="queued", mode="job",
+                                step_budget=task["steps_used"] + self.agent.job_steps)
+
+    def reply_to_question(self, text):
+        """A typed or spoken reply answers the pending question instead of starting a new task."""
+        number = self.memory.get("waiting")
+        task = self.memory.task(int(number)) if number else None
+        if not task or task["status"] != "paused":
+            return False
+        self.answered(task, text)
+        return True
+
     def progress(self, task, text):
         key = f"progress:{task['id']}"
         message_id = self.memory.get(key)
@@ -217,6 +232,8 @@ class Bot(features.Features):
         if text == WORK_BUTTON:
             return self.work_menu(cid)
         if not text.startswith("/"):
+            if self.reply_to_question(text):
+                return
             self.start_task(cid, text)
             return
         words = text.split(maxsplit=1)
@@ -298,9 +315,7 @@ class Bot(features.Features):
             asked = self.memory.checkpoints(task["id"], "question") if task else []
             if not asked or task["status"] != "paused" or not index.isdigit() or int(index) >= len(asked[-1][1]):
                 return self.answer(query, "আর প্রযোজ্য না।")
-            self.memory.add(task["id"], "decision", f"Owner answered: {asked[-1][1][int(index)]}. Do not ask again.")
-            self.memory.update_task(task["id"], status="queued", mode="job",
-                                    step_budget=task["steps_used"] + self.agent.job_steps)
+            self.answered(task, asked[-1][1][int(index)])
             return self.answer(query, "ঠিক আছে, শুরু করছি")
         if action not in ("ap", "rj"):
             return self.answer(query, "Unknown button.")
@@ -333,6 +348,8 @@ class Bot(features.Features):
             self.memory.update_task(t["id"], status="stopped")
         self.memory.run("UPDATE approvals SET status='rejected' WHERE status='pending'")
         self.executor.kill()
+        self.memory.set("auto_until", 0)
+        self.memory.run("DELETE FROM kv WHERE key LIKE 'retry:%'")
         self.send(chat, f"Stopped {len(tasks)} task(s); pending approvals cancelled.")
 
     def resume(self, chat, task_id):
@@ -383,6 +400,12 @@ class Bot(features.Features):
                 self.memory.add(row["task"], "blocker", "approval expired")
                 self.memory.update_task(row["task"], status="paused")
                 self.send(row["chat"], f"Approval expired; task {row['task']} paused. /resume {row['task']}")
+        for item in self.memory.all("SELECT key,value FROM kv WHERE key LIKE 'retry:%'"):
+            if float(item["value"]) <= time.time():
+                self.memory.run("DELETE FROM kv WHERE key=?", (item["key"],))
+                task = self.memory.task(int(item["key"].split(":")[1]))
+                if task and task["status"] == "paused":
+                    self.memory.update_task(task["id"], status="queued")
         try:
             epoch, row = self.approved.get_nowait()
         except queue.Empty:
@@ -481,8 +504,8 @@ def main():
                 max_output=int(os.environ.get("MAX_OUTPUT_TOKENS", 4000)),
                 backup=os.environ.get("BACKUP_MODEL") or "openai/gpt-oss-20b")
     bot = Bot(owner, Telegram(http, token), memory, ws, Executor(ws, (token, key, os.environ.get("GITHUB_TOKEN"), os.environ.get("DEPLOY_HOOK_URL"))), groq, web=http,
-              job_steps=int(os.environ.get("JOB_STEPS", 60)),
-              token_budget=int(os.environ.get("TOKEN_BUDGET", 400000)),
+              job_steps=int(os.environ.get("JOB_STEPS", 150)),
+              token_budget=int(os.environ.get("TOKEN_BUDGET", 1500000)),
               context_chars=int(os.environ.get("CONTEXT_CHARS", 12000)),
               cmd_timeout=int(os.environ.get("CMD_TIMEOUT", 120)))
     if os.environ.get("PORT"):

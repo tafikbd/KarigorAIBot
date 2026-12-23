@@ -2,7 +2,10 @@
 import logging
 import os
 import queue
+import random
+import signal
 import threading
+import traceback
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -11,13 +14,12 @@ import agents
 import features
 from agent import Agent, Groq
 from formatting import split_markdown, to_html
-from memory import ACTIVE, Memory
+from memory import CANCELLABLE, Memory
 from tools import APPROVE, NEVER, Denied, Executor, Workspace, classify
 
 BASE = Path(__file__).resolve().parent
 log = logging.getLogger("agent-bot")
 MAX_FILE = 20 * 1024 * 1024
-GREETINGS = {"hi", "hello", "hey", "salam", "thanks", "ok", "হাই", "হ্যালো", "সালাম", "আসসালামু আলাইকুম", "ধন্যবাদ"}
 AGENTS_BUTTON, WORK_BUTTON = "🤖 এজেন্ট বাছুন", "📂 কাজ ও ফাইল"
 MENU = {"📊 স্ট্যাটাস": "/status", "📁 ফাইল": "/files", "⏹ থামাও": "/stop", "🆕 নতুন চ্যাট": "/reset"}
 COMMANDS = (("menu", "বাটন মেনু"), ("auto", "অটো মোড (৩০ মিনিট)"), ("status", "কাজের অবস্থা"), ("files", "ফাইল তালিকা"),
@@ -136,7 +138,8 @@ class Bot(features.Features):
         self.send(chat, f"Approval needed (one use, {self.agent.approval_ttl}s)\n{what}", buttons)
 
     def agent_name(self):
-        return self.memory.get("agent", "team")
+        name = self.memory.get("agent", "coder")
+        return name if name in agents.MENU_AGENTS else "coder"  # also retires a saved "team" choice
 
     def menu(self, chat):
         """Two big buttons under the text box; each opens its choices in the chat."""
@@ -147,8 +150,8 @@ class Bot(features.Features):
     def agent_menu(self, chat):
         now = self.agent_name()
         buttons = [{"text": ("🟢 " if n == now else "") + agents.label(n), "callback_data": f"ag:{n}"}
-                   for n in (*agents.AGENTS, "team")]
-        rows = [buttons[i:i + 2] for i in range(0, len(agents.AGENTS), 2)] + [[buttons[-1]]]
+                   for n in agents.MENU_AGENTS]
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
         self.send(chat, "কোন এজেন্ট কাজ করবে?", {"inline_keyboard": rows})
 
     def work_menu(self, chat):
@@ -190,14 +193,12 @@ class Bot(features.Features):
         except TelegramError as e:
             log.warning("%s", e)
 
-    def start_task(self, chat, goal, agent=None, mode="fast", force=False):
+    def start_task(self, chat, goal, agent=None, mode="fast"):
         prefix = self.memory.get("prefix")
         if prefix:
-            goal, force = f"{prefix} {goal}", True
+            goal = f"{prefix} {goal}"
             self.memory.set("prefix", "")
         agent = agent or self.agent_name()
-        if agent == "team" and not force and (goal.strip(" !?।.").lower() in GREETINGS or not features.is_big(goal)):
-            agent = "coder"  # small jobs do not need the whole team
         if agent == "team":
             mode = "job"
         task_id = self.agent.submit(self.owner, chat, goal, mode, agent)
@@ -283,7 +284,7 @@ class Bot(features.Features):
         if not self.is_owner(query.get("from"), chat):
             return self.answer(query, "Not authorized.")
         action, _, token = (query.get("data") or "").partition(":")
-        if action == "ag" and (token == "team" or token in agents.AGENTS):
+        if action == "ag" and token in agents.MENU_AGENTS:
             self.memory.set("agent", token)
             self.answer(query, f"{agents.label(token)} সক্রিয়")
             return self.menu(chat["id"])
@@ -342,21 +343,24 @@ class Bot(features.Features):
 
     def stop(self, chat):
         self.epoch += 1
-        marks = ",".join("?" * len(ACTIVE))
-        tasks = self.memory.all(f"SELECT id FROM tasks WHERE status IN ({marks})", ACTIVE)
+        marks = ",".join("?" * len(CANCELLABLE))
+        tasks = self.memory.all(f"SELECT id FROM tasks WHERE status IN ({marks})", CANCELLABLE)
         for t in tasks:
             self.memory.update_task(t["id"], status="stopped")
         self.memory.run("UPDATE approvals SET status='rejected' WHERE status='pending'")
         self.executor.kill()
         self.memory.set("auto_until", 0)
         self.memory.run("DELETE FROM kv WHERE key LIKE 'retry:%'")
+        self.memory.set("waiting", "")  # or the next message is taken as an answer to a stopped task
+        self.memory.set("prefix", "")
         self.send(chat, f"Stopped {len(tasks)} task(s); pending approvals cancelled.")
 
     def resume(self, chat, task_id):
         t = self.memory.task(task_id)
         if not t or t["status"] not in ("paused", "stopped", "failed"):
             return self.send(chat, "That task cannot be resumed.")
-        self.memory.update_task(task_id, force=True, status="queued", mode="job",
+        self.memory.run("DELETE FROM kv WHERE key=?", (f"retry:{task_id}",))
+        self.memory.update_task(task_id, force=True, status="queued", mode="job", retries=0,
                                 step_budget=t["steps_used"] + self.agent.job_steps,
                                 token_budget=t["tokens_used"] + self.agent.token_budget)
         self.send(chat, f"Task {task_id} resumed.")
@@ -415,7 +419,7 @@ class Bot(features.Features):
             try:
                 self.agent.run_shift(task["id"])
             except Exception as e:  # keep the worker alive and the task recoverable
-                log.error("task %s: %s", task["id"], type(e).__name__)
+                log.error("task %s failed:\n%s", task["id"], self.executor.scrub(traceback.format_exc()))
                 self.memory.update_task(task["id"], status="paused")
                 self.send(task["chat"], f"Task {task['id']} paused after {type(e).__name__}.")
             return True
@@ -439,7 +443,7 @@ class Bot(features.Features):
     def poll_once(self):
         offset = int(self.memory.get("offset", 0))
         # "timeout" here is Telegram's long-poll seconds; the HTTP timeout must be longer
-        updates = self.tg.call("getUpdates", http_timeout=70, timeout=50, offset=offset,
+        updates = self.tg.call("getUpdates", http_timeout=40, timeout=25, offset=offset,
                                allowed_updates=["message", "callback_query"])
         for u in updates:
             self.memory.set("offset", u["update_id"] + 1)  # at-most-once: never replay a command
@@ -481,6 +485,12 @@ def load_env(path):
             os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
 
 
+def on_sigterm(signum, frame):
+    """Render sends SIGTERM on every deploy; break out of the long poll and shut down cleanly."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
 def main():
     import httpx  # imported here so unit tests run without network packages
 
@@ -496,20 +506,23 @@ def main():
     if data.is_relative_to(root) or BASE.is_relative_to(root):
         raise SystemExit("WORKSPACE_DIR must not contain DATA_DIR or the bot's own code")
     memory = Memory(data / "agent.db")
-    memory.recover()
+    interrupted = memory.recover()
     ws = Workspace(root, memory)
     http = httpx.Client()
     groq = Groq(http, key, os.environ.get("GROQ_MODEL") or "openai/gpt-oss-120b",
                 os.environ.get("GROQ_BASE_URL") or "https://api.groq.com/openai/v1",
                 max_output=int(os.environ.get("MAX_OUTPUT_TOKENS", 4000)),
+                tpm=int(os.environ.get("GROQ_TPM", 8000)),
                 backup=os.environ.get("BACKUP_MODEL") or "openai/gpt-oss-20b")
     bot = Bot(owner, Telegram(http, token), memory, ws, Executor(ws, (token, key, os.environ.get("GITHUB_TOKEN"), os.environ.get("DEPLOY_HOOK_URL"))), groq, web=http,
               job_steps=int(os.environ.get("JOB_STEPS", 150)),
               token_budget=int(os.environ.get("TOKEN_BUDGET", 1500000)),
               context_chars=int(os.environ.get("CONTEXT_CHARS", 12000)),
               cmd_timeout=int(os.environ.get("CMD_TIMEOUT", 120)))
+    signal.signal(signal.SIGTERM, on_sigterm)
+    server = None
     if os.environ.get("PORT"):
-        start_health_server(int(os.environ["PORT"]))
+        server = start_health_server(int(os.environ["PORT"]))
     stop_event = threading.Event()
     thread = threading.Thread(target=bot.worker, args=(stop_event,), daemon=True)
     thread.start()
@@ -517,6 +530,13 @@ def main():
         bot.tg.call("setMyCommands", commands=[{"command": c, "description": d} for c, d in COMMANDS])
     except TelegramError as e:
         log.warning("%s", e)
+    try:  # a leftover webhook also causes 409 on getUpdates
+        bot.tg.call("deleteWebhook")
+    except TelegramError as e:
+        log.warning("%s", e)
+    if interrupted:
+        ids = ", ".join(f"#{i}" for i in interrupted)
+        bot.send(bot.owner, f"♻️ রিস্টার্ট হয়েছে। অসমাপ্ত টাস্ক থামিয়ে রেখেছি: {ids}। চালাতে /resume <id>, বাতিল করতে /stop")
     log.info("Polling started")
     delay = 1
     try:
@@ -526,8 +546,8 @@ def main():
                 delay = 1
             except TelegramError as e:
                 msg = str(e)
-                wait = max(delay, 10) if "409" in msg else delay
-                log.warning("%s; retry in %ss", e, wait)
+                wait = max(delay, 10) + random.random() * 3 if "409" in msg else delay
+                log.warning("%s; retry in %.0fs", e, wait)
                 time.sleep(wait)
                 delay = min(60, max(delay * 2, wait))
     except KeyboardInterrupt:
@@ -535,6 +555,13 @@ def main():
     finally:
         stop_event.set()
         bot.executor.kill()
+        try:  # confirm handled updates so the next instance does not receive them again
+            bot.tg.call("getUpdates", offset=int(memory.get("offset", 0)), timeout=0, limit=1, http_timeout=5)
+        except TelegramError:
+            pass
+        thread.join(5)
+        if server:
+            server.shutdown()
 
 
 if __name__ == "__main__":

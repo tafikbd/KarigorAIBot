@@ -7,12 +7,18 @@ import shlex
 import shutil
 import threading
 import time
+from urllib.parse import urlsplit
 
 import agents
 import pdf_maker
 from tools import APPROVE, AUTO, NEVER, Denied, check_url, classify, fetch_text, sha256
 
-SYSTEM = """You are Karigor AI, the owner's private team of agents. Reply in the owner's language (Bangla if they write Bangla).
+SYSTEM = """You are Karigor AI, the owner's private team of agents. Always reply and ask questions in Bangla (Bengali script), unless the owner clearly writes in English.
+Never ask for a token, API key or password in chat: code must read them from environment variables, and you only
+name the variables to put in .env. The owner uses the Groq API (GROQ_API_KEY, GROQ_MODEL) for AI features unless
+they say otherwise. Choose sensible defaults and build instead of asking.
+For web research use your built-in search. In bots you build for the owner, use Groq's built-in
+browser_search tool instead of SerpApi or other services that need another paid key.
 How to work:
 1. Understand the real goal. Think carefully and check your answer before giving it.
 2. Act with tools instead of describing what could be done. Never ask for approval in text: just call the tool,
@@ -52,6 +58,10 @@ TOOLS = [
 ]
 
 
+# official documentation sites: reading a page there needs no approval
+DOC_HOSTS = {"pypi.org", "docs.python.org", "docs.python-telegram-bot.org", "core.telegram.org", "console.groq.com"}
+
+
 class GroqError(RuntimeError):
     pass
 
@@ -78,7 +88,7 @@ class Groq:
 
     def transcribe(self, audio):
         r = self.http.post(self.url.replace("/chat/completions", "/audio/transcriptions"),
-                           data={"model": "whisper-large-v3-turbo"}, files={"file": ("voice.ogg", audio)},
+                           data={"model": "whisper-large-v3", "language": os.environ.get("VOICE_LANGUAGE") or "bn"}, files={"file": ("voice.ogg", audio)},
                            headers={"Authorization": f"Bearer {self.key}"}, timeout=90)
         if r.status_code != 200:
             raise GroqError(f"voice HTTP {r.status_code}")
@@ -173,11 +183,22 @@ def compile_context(memory, ws, task, max_chars=8000):
             {"role": "user", "content": head + (body or "none yet")}]
 
 
+def auto_allowed(argv):
+    """Auto mode covers running workspace Python files and tests only: no -c, no pip, nothing else."""
+    if argv[0] == "pytest":
+        return True
+    if argv[0] not in ("python", "python3") or len(argv) < 2:
+        return False
+    if argv[1] == "-m":
+        return len(argv) > 2 and argv[2] in ("unittest", "pytest", "py_compile")
+    return argv[1].endswith(".py") and not argv[1].startswith("-")
+
+
 class Agent:
     """send(chat, text), ask(chat, token, payload) and send_file(chat, path) are supplied by the bot."""
 
     def __init__(self, memory, ws, executor, groq, send, ask, send_file, web=None, *,
-                 fast_steps=5, job_steps=60, token_budget=400_000, shift_steps=4,
+                 fast_steps=5, job_steps=150, token_budget=1_500_000, shift_steps=4,
                  context_chars=12000, cmd_timeout=120, approval_ttl=600, resolver=None):
         self.memory, self.ws, self.executor, self.groq, self.web = memory, ws, executor, groq, web
         self.send, self.ask, self.send_file = send, ask, send_file
@@ -216,7 +237,7 @@ class Agent:
             if t["steps_used"] >= t["step_budget"] or t["tokens_used"] >= t["token_budget"]:
                 if t["mode"] == "fast" and t["tokens_used"] < t["token_budget"]:
                     self.memory.update_task(task_id, mode="job", step_budget=self.job_steps)
-                    self.send(t["chat"], f"Task {task_id} is long, so it now runs as a durable job.")
+                    self.send(t["chat"], f"Task {task_id} বড় কাজ, তাই ধাপে ধাপে চলতে থাকবে।")
                     continue
                 self.memory.update_task(task_id, status="paused")
                 self.send(t["chat"], f"Task {task_id} paused: budget used. /resume {task_id} adds more.")
@@ -228,7 +249,11 @@ class Agent:
             except GroqError as e:
                 self.memory.add(task_id, "blocker", str(e))
                 if self.memory.update_task(task_id, status="paused", retries=t["retries"] + 1):
-                    self.send(t["chat"], f"Task {task_id} paused: {e}. /resume {task_id} to retry.")
+                    if ("429" in str(e) or "rate limit" in str(e)) and t["retries"] < 6:
+                        self.memory.set(f"retry:{task_id}", time.time() + 300)
+                        self.send(t["chat"], f"⏸ Groq-এর লিমিট শেষ। Task {task_id} ৫ মিনিট পর নিজেই আবার শুরু হবে।")
+                    else:
+                        self.send(t["chat"], f"Task {task_id} থেমেছে: {e}। আবার চালাতে /resume {task_id}")
                 break
             self.memory.update_task(task_id, steps_used=t["steps_used"] + 1,
                                     tokens_used=t["tokens_used"] + tokens)
@@ -281,7 +306,8 @@ class Agent:
             if tier == NEVER:
                 self.memory.add(task_id, "avoid", f"blocked command: {a['command']}")
                 return f"BLOCKED: {reason}"
-            if tier == AUTO:
+            auto = time.time() < float(self.memory.get("auto_until", 0))
+            if tier == AUTO or (auto and auto_allowed(argv)):
                 return self.execute(task_id, argv, self.cmd_timeout)
             self.request(t["owner"], chat, task_id, {
                 "kind": "command", "argv": argv, "cwd": str(self.ws.root), "timeout": self.cmd_timeout,
@@ -289,6 +315,10 @@ class Agent:
             return None
         if name == "fetch_url":
             check_url(a["url"], **({"resolver": self.resolver} if self.resolver else {}))
+            parts = urlsplit(a["url"])
+            if parts.hostname in DOC_HOSTS and not parts.query:
+                text = fetch_text(self.web, a["url"], **({"resolver": self.resolver} if self.resolver else {}))
+                return f"{a['url']}:\n{text[:3000]}"
             self.request(t["owner"], chat, task_id, {"kind": "fetch", "url": a["url"]})
             return None
         if name == "make_pdf":
@@ -301,10 +331,14 @@ class Agent:
             return "plan saved"
         if name == "ask_owner":
             options = [o.strip()[:40] for o in str(a["options"]).split("|") if o.strip()][:4] or ["ঠিক আছে"]
+            if self.memory.checkpoints(task_id, "question"):
+                return "You already asked once. Do not ask again: use sensible defaults and do the work."
             self.memory.add(task_id, "question", options)
+            self.memory.set("waiting", task_id)
             self.memory.update_task(task_id, status="paused")
-            self.send(chat, a["question"], {"inline_keyboard": [
-                [{"text": o, "callback_data": f"an:{task_id}:{i}"}] for i, o in enumerate(options)]})
+            listed = "\n".join(f"{i}. {o}" for i, o in enumerate(options, 1))
+            self.send(chat, f"{a['question']}\n\n{listed}\n\nনম্বর চাপুন, অথবা নিজের উত্তর লিখে পাঠান।", {"inline_keyboard": [
+                [{"text": str(i + 1), "callback_data": f"an:{task_id}:{i}"} for i in range(len(options))]]})
             return f"asked owner: {a['question']}"
         if name == "finish":
             self.complete(task_id, a["summary"])
@@ -374,7 +408,9 @@ class Agent:
             self.memory.add(task_id, "evidence", self.executor.scrub(result))
             self.memory.update_task(task_id, status="queued")
             self.handoff(task_id)
-        self.send(chat, result[:3500])
+        if p["kind"] == "fetch" and not result.startswith("ERROR"):
+            result = "✅ পেজটা পড়ে নিলাম, কাজ চলছে।"  # raw page text stays in the task, not the chat
+        self.send(chat, result[:1500])
 
     def reject(self, row):
         task_id, p = row["task"], row["payload"]

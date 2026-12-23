@@ -228,7 +228,7 @@ class Agent:
             self.executor.scrub(f"# Task {task_id} [{t['status']}]\nSteps remaining: {left}\n\n{brief}\n"),
             encoding="utf-8")
 
-    def run_shift(self, task_id):
+        def run_shift(self, task_id):
         """Run up to shift_steps model turns; the task stays queued if unfinished."""
         for _ in range(self.shift_steps):
             t = self.memory.task(task_id)
@@ -244,14 +244,15 @@ class Agent:
                 break
             try:
                 _, effort, search, _ = agents.AGENTS[agents.current(t)]
-                message, tokens = self.groq.chat(
-                    compile_context(self.memory, self.ws, t, self.context_chars), TOOLS, effort, search)
+                ctx = compile_context(self.memory, self.ws, t, self.context_chars)
+                message, tokens = self.groq.chat(ctx, TOOLS, effort, search)
             except GroqError as e:
                 self.memory.add(task_id, "blocker", str(e))
                 if self.memory.update_task(task_id, status="paused", retries=t["retries"] + 1):
-                    if ("429" in str(e) or "rate limit" in str(e)) and t["retries"] < 6:
-                        self.memory.set(f"retry:{task_id}", time.time() + 300)
-                        self.send(t["chat"], f"⏸ Groq-এর লিমিট শেষ। Task {task_id} ৫ মিনিট পর নিজেই আবার শুরু হবে।")
+                    if ("429" in str(e) or "rate limit" in str(e).lower()) and t["retries"] < 6:
+                        wait_s = min(300, 60 * (t["retries"] + 1))
+                        self.memory.set(f"retry:{task_id}", time.time() + wait_s)
+                        self.send(t["chat"], f"⏸ Groq-এর লিমিট শেষ। Task {task_id} {wait_s // 60} মিনিট পর নিজেই আবার শুরু হবে।")
                     else:
                         self.send(t["chat"], f"Task {task_id} থেমেছে: {e}। আবার চালাতে /resume {task_id}")
                 break
@@ -261,7 +262,17 @@ class Agent:
                 break
             calls = message.get("tool_calls") or []
             if not calls:
-                self.complete(task_id, (message.get("content") or "").strip() or "(empty reply)")
+                text = (message.get("content") or "").strip()
+                if not text:
+                    # Empty reply guard: retry once without tools before giving up
+                    try:
+                        retry_ctx = ctx + [{"role": "user", "content": "Your previous reply was empty. Write your complete answer now in Bangla."}]
+                        retry_msg, retry_tokens = self.groq.chat(retry_ctx, None, "low", False)
+                        self.memory.update_task(task_id, tokens_used=t["tokens_used"] + tokens + retry_tokens)
+                        text = (retry_msg.get("content") or "").strip()
+                    except GroqError:
+                        pass
+                self.complete(task_id, text or "⚠️ উত্তর তৈরি করা যায়নি (মডেল খালি উত্তর দিয়েছে)। অনুগ্রহ করে আবার চেষ্টা করুন।")
                 break
             for call in calls:
                 if self.status(task_id) != "running":
@@ -270,6 +281,7 @@ class Agent:
         if self.status(task_id) == "running":
             self.memory.update_task(task_id, status="queued")
         self.handoff(task_id)
+
 
     def dispatch(self, task_id, call):
         t = self.memory.task(task_id)

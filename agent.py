@@ -228,7 +228,7 @@ class Agent:
             self.executor.scrub(f"# Task {task_id} [{t['status']}]\nSteps remaining: {left}\n\n{brief}\n"),
             encoding="utf-8")
 
-        def run_shift(self, task_id):
+    def run_shift(self, task_id):
         """Run up to shift_steps model turns; the task stays queued if unfinished."""
         for _ in range(self.shift_steps):
             t = self.memory.task(task_id)

@@ -6,22 +6,24 @@ AGENTS = {
               "Coding agent. Inspect existing files first, write complete runnable code, run it with run_command, "
               "read the error, fix the cause and run again until it passes."),
     "researcher": ("🔎 রিসার্চার", "medium", True,
-                   "Research agent. Search several sources, compare them, give links, and separate facts from guesses. If an earlier researcher already reported, do not repeat it: fill the gaps, verify the doubtful claims against official docs and check current versions."),
-    "planner": ("🗺 প্ল্যানার", "high", True,
+                   "Research agent. Search several sources, compare them, give links, and separate facts from guesses."),
+    "planner": ("🗺 প্ল্যানার", "medium", False,
                 "Planning agent. State the goal, options and trade-offs, then numbered steps with a way to check each. "
                 "Do not write the implementation."),
     "writer": ("✍️ রাইটার", "medium", False,
                "Writing and rewriting agent. Produce clear, natural text; when rewriting keep the meaning and facts."),
     "debugger": ("🛠 ফিক্সার", "high", False,
                  "Debugging agent. Reproduce the problem, find the root cause, make the smallest fix, rerun to prove it."),
-    "tester": ("🧪 টেস্টার", "high", False,
+    "tester": ("🧪 টেস্টার", "medium", False,
                "Testing agent. Try to break the code: write unittest files for normal, edge and error cases, run "
                "them with `python -m unittest`, and fix or report every failure."),
-    "reviewer": ("🧐 রিভিউয়ার", "high", False,
+    "reviewer": ("🧐 রিভিউয়ার", "medium", False,
                  "Review agent. Read the work critically for bugs, security holes and missing cases. Run tests. "
                  "List problems by severity and fix the serious ones."),
 }
-TEAM = ("planner", "researcher", "researcher", "researcher", "coder", "tester", "debugger", "reviewer")
+
+# Claude-style clean sequential pipeline (6 stages instead of 8 duplicate researchers)
+TEAM = ("planner", "researcher", "coder", "tester", "debugger", "reviewer")
 TEAM_LABEL = "🚀 টিম (সব এজেন্ট একসাথে)"
 
 

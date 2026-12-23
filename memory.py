@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 ACTIVE = ("queued", "running", "waiting_approval")
+CANCELLABLE = ACTIVE + ("paused",)
 
 
 class Memory:
@@ -130,15 +131,19 @@ class Memory:
             return rows
 
     def recover(self):
-        """After a restart, re-queue interrupted work without repeating consumed actions."""
+        """After a restart, pause unfinished work so it never mixes with new requests. Returns the ids."""
         with self.lock:
-            self.run("UPDATE tasks SET status='queued' WHERE status='running'")
-            stuck = self.all("SELECT id FROM tasks WHERE status='waiting_approval' AND id NOT IN "
-                             "(SELECT task FROM approvals WHERE status='pending' AND task IS NOT NULL)")
-            for t in stuck:
-                self.add(t["id"], "evidence", "Restarted during an approved action. Outcome unknown: "
-                                              "verify state before repeating it.")
-                self.update_task(t["id"], status="queued")
+            rows = self.all("SELECT id,status FROM tasks WHERE status='running' OR status='queued' OR "
+                            "(status='waiting_approval' AND id NOT IN "
+                            "(SELECT task FROM approvals WHERE status='pending' AND task IS NOT NULL))")
+            for t in rows:
+                if t["status"] == "waiting_approval":
+                    self.add(t["id"], "evidence", "Restarted during an approved action. Outcome unknown: "
+                                                  "verify state before repeating it.")
+                self.update_task(t["id"], status="paused")
+            self.run("DELETE FROM kv WHERE key LIKE 'retry:%'")
+            self.set("waiting", "")
+            return [t["id"] for t in rows]
 
     # key/value
     def get(self, key, default=None):

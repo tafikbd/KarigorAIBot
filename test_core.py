@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pdf_maker
-from agent import Groq, GroqError, compile_context
+from agent import Groq, GroqError, compile_context, estimate_tokens
 from bot import Bot, Telegram, chunks
 import agents
 from memory import Memory
@@ -145,28 +145,25 @@ class Access(Base):
 
 class Agents(Base):
     def test_menu_choice_is_used(self):
-        self.press("ag:writer")
+        self.press("ag:reviewer")
         self.ai.script = [reply("done")]
         self.msg("write a note")
         self.drain()
-        self.assertEqual(self.memory.task(1)["agent"], "writer")
-        self.assertIn("Writing and rewriting", self.ai.requests[0]["messages"][-1]["content"])
+        self.assertEqual(self.memory.task(1)["agent"], "reviewer")
+        self.assertIn("Review agent", self.ai.requests[0]["messages"][-1]["content"])
 
     def test_team_runs_every_stage(self):
-        self.press("ag:team")
         self.ai.script = [reply(f"stage {i}") for i in range(len(agents.TEAM))]
-        self.msg("build it")
+        self.msg("/team build it")
         self.drain()
         task = self.memory.task(1)
         self.assertEqual((task["status"], task["summary"], len(self.ai.requests)), ("done", f"stage {len(agents.TEAM) - 1}", len(agents.TEAM)))
         self.assertIn("stage 2", self.ai.requests[3]["messages"][-1]["content"])
 
-    def test_team_is_default_except_for_greetings(self):
-        self.memory.run("DELETE FROM kv WHERE key='agent'")
-        self.msg("হ্যালো")
+    def test_single_coder_is_default_even_if_team_was_saved(self):
+        self.memory.set("agent", "team")
         self.msg("make a calculator")
-        self.assertEqual([t["agent"] for t in self.memory.all("SELECT agent FROM tasks ORDER BY id")],
-                         ["coder", "team"])
+        self.assertEqual(self.memory.task(1)["agent"], "coder")
 
     def test_zip_upload_then_undo_and_export(self):
         data = io.BytesIO()
@@ -381,7 +378,7 @@ class Jobs(Base):
 
     def test_bad_syntax_is_reported(self):
         self.ai.script = [reply(None, ("write_file", {"path": "src/b.py", "content": "def ("})),
-                          reply("all good")]
+                          reply("all good"), reply("all good"), reply("all good")]
         self.msg("/deep x")
         self.drain()
         self.assertEqual(self.memory.task(1)["status"], "failed")
@@ -391,7 +388,7 @@ class Jobs(Base):
         self.ai.script = [
             reply(None, ("write_file", {"path": "src/c.py", "content": "import sys\n"}),
                   ("write_file", {"path": "src/c.py", "content": "sys.exit(3)\n", "append": True})),
-            reply(None, ("run_command", {"command": "python3 src/c.py"})), reply("works")]
+            reply(None, ("run_command", {"command": "python3 src/c.py"})), reply("works"), reply("works"), reply("works")]
         self.msg("/deep x")
         self.drain()
         self.press(self.tg.buttons()[0])
@@ -416,7 +413,7 @@ class Jobs(Base):
         self.msg("loop")
         self.drain()
         self.assertEqual(self.memory.task(1)["status"], "paused")
-        self.assertIn("durable job", self.said())
+        self.assertIn("বড় কাজ", self.said())
         self.ai.script = [reply("finished")]
         self.msg("/resume 1")
         self.drain()
@@ -438,7 +435,7 @@ class Jobs(Base):
         self.memory.update_task(a, status="running")
         self.memory.update_task(b, status="waiting_approval")
         self.memory.recover()
-        self.assertEqual([self.memory.task(i)["status"] for i in (a, b)], ["queued", "queued"])
+        self.assertEqual([self.memory.task(i)["status"] for i in (a, b)], ["paused", "paused"])
         self.assertIn("Outcome unknown", self.memory.checkpoints(b, "evidence")[0][1])
 
     def test_fetch_needs_approval(self):
@@ -456,6 +453,111 @@ class Jobs(Base):
                               ("https://u:p@example.com", PUBLIC), ("file:///etc/passwd", PUBLIC)):
             with self.assertRaises(Denied):
                 check_url(url, resolver)
+
+
+class Stability(Base):
+    def test_stop_cancels_paused_and_new_message_starts_new_task(self):
+        self.ai.script = [reply(None, ("ask_owner", {"question": "?", "options": "A|B"}))]
+        self.msg("first job")
+        self.drain()
+        self.msg("/stop")
+        self.assertIn("Stopped 1", self.tg.texts()[-1])
+        self.msg("second job")
+        self.assertEqual([t["status"] for t in self.memory.all("SELECT status FROM tasks ORDER BY id")],
+                         ["stopped", "queued"])
+
+    def test_empty_reply_retries_then_pauses(self):
+        self.ai.script = [reply(""), reply("")]
+        self.msg("x")
+        self.drain()
+        self.assertEqual(self.memory.task(1)["status"], "paused")
+        self.ai.script = [reply("ok")]
+        self.msg("/resume 1")
+        self.drain()
+        self.assertEqual(self.memory.task(1)["status"], "done")
+
+    def test_long_rate_limit_is_scheduled_not_slept(self):
+        self.ai.script = [Resp({}, 429, {"retry-after": "300"})]
+        self.msg("x")
+        self.drain()
+        self.assertEqual(self.memory.task(1)["status"], "paused")
+        self.assertGreater(float(self.memory.get("retry:1")), time.time() + 290)
+
+    def test_big_request_is_trimmed_and_413_shrinks(self):
+        messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "বাংলা " * 9000}]
+        self.ai.script = [Resp({}, 413), reply("ok")]
+        Groq(self.ai, "k", "openai/gpt-oss-120b").chat(messages, search=True, effort="low")
+        first, second = self.ai.requests
+        self.assertLess(estimate_tokens(first["messages"][-1]["content"]) + first["max_completion_tokens"], 8000)
+        self.assertLess(len(second["messages"][-1]["content"]), len(first["messages"][-1]["content"]))
+        self.assertNotIn("tools", second)
+
+    def test_400_with_search_falls_back(self):
+        self.ai.script = [Resp({"error": "bad"}, 400), reply("ok")]
+        Groq(self.ai, "k", "openai/gpt-oss-120b").chat([{"role": "user", "content": "q"}], search=True)
+        self.assertNotIn("tools", self.ai.requests[1])
+
+
+class Coding(Base):
+    def test_search_then_edit(self):
+        self.ws.write("src/a.txt", "alpha\nbeta\n")
+        self.ai.script = [reply(None, ("search_code", {"query": "BETA"})),
+                          reply(None, ("edit_file", {"path": "src/a.txt", "old": "beta", "new": "gamma"})),
+                          reply("done")]
+        self.msg("change it")
+        self.drain()
+        self.assertIn("src/a.txt:2: beta", self.ai.requests[1]["messages"][-1]["content"])
+        self.assertEqual((self.ws.root / "src/a.txt").read_text(), "alpha\ngamma\n")
+
+    def test_ambiguous_edit_is_refused(self):
+        self.ws.write("src/a.txt", "x x")
+        self.ai.script = [reply(None, ("edit_file", {"path": "src/a.txt", "old": "x", "new": "y"})), reply("done")]
+        self.msg("change it")
+        self.drain()
+        self.assertEqual((self.ws.root / "src/a.txt").read_text(), "x x")
+        self.assertIn("found 2 times", self.ai.requests[-1]["messages"][-1]["content"])
+
+    def test_unrun_code_is_sent_back_then_verified(self):
+        self.memory.set("auto_until", time.time() + 60)
+        self.ai.script = [reply(None, ("write_file", {"path": "src/a.py", "content": "print(1)\n"})),
+                          reply("done"),
+                          reply(None, ("run_command", {"command": "python3 src/a.py"})),
+                          reply("really done")]
+        self.msg("make a script")
+        self.drain()
+        self.assertEqual(self.memory.task(1)["summary"], "really done")
+        self.assertNotIn("চালিয়ে দেখা হয়নি", self.tg.texts()[-1])
+
+    def test_never_run_code_is_reported_honestly(self):
+        self.ai.script = [reply(None, ("write_file", {"path": "src/a.py", "content": "print(1)\n"})),
+                          reply("done"), reply("done"), reply("done")]
+        self.msg("make a script")
+        self.drain()
+        self.assertIn("চালিয়ে দেখা হয়নি", self.tg.texts()[-1])
+
+    def test_research_without_search_is_flagged(self):
+        self.ai.script = [reply(None, ("research", {"question": "q"})), reply("from memory"), reply("done")]
+        self.msg("check")
+        self.drain()
+        self.assertIn("web search did not run", self.ai.requests[-1]["messages"][-1]["content"])
+
+
+class Chat(Base):
+    def test_typing_is_shown_while_working(self):
+        self.ai.script = [reply("ok")]
+        self.msg("x")
+        self.drain()
+        self.assertIn("sendChatAction", [c[0] for c in self.tg.calls])
+
+    def test_long_pause_is_a_new_message_and_status_shows_wait(self):
+        body = {"error": {"message": "tokens per day (TPD)"}}
+        self.ai.script = [Resp(body, 429, {"retry-after": "840"})]
+        self.msg("x")
+        self.drain()
+        self.assertEqual(self.tg.calls[-1][0], "sendMessage")
+        self.assertIn("দৈনিক", self.tg.texts()[-1])
+        self.msg("/status")
+        self.assertIn("মিনিট পর চলবে", self.tg.texts()[-1])
 
 
 class Context(Base):
